@@ -4,13 +4,15 @@
 
 | | Ticket prices | Stock prices |
 |---|---|---|
-| Name | Ignav Flight Fares API | Yahoo Finance |
-| Address | https://ignav.com/api/fares/one-way | https://finance.yahoo.com/quote/ELAL.TA <br> https://finance.yahoo.com/quote/ISRG.TA |
-| Access method | REST API, called from Python with the `requests` library | The `yfinance` Python library |
-| Data format | JSON | Table, saved as CSV |
-| Key / username required? | Yes, a personal API key | No |
+| Name | Ignav Flight Fares API | Yahoo Finance chart endpoint |
+| Address used by collect.sh | https://ignav.com/api/fares/one-way | https://query1.finance.yahoo.com/v8/finance/chart/ELAL.TA <br> https://query1.finance.yahoo.com/v8/finance/chart/ISRG.TA |
+| Web page | https://ignav.com | https://finance.yahoo.com/quote/ELAL.TA <br> https://finance.yahoo.com/quote/ISRG.TA |
+| Access method | REST API, `curl -X POST` with a JSON body and the API key in the `X-Api-Key` header | `curl` GET request (with a browser `User-Agent` header) |
+| Format returned | JSON | JSON |
+| Format saved | CSV (converted with `jq`) | CSV (converted with `jq`) |
+| Key / username required? | Yes, a personal API key, read from the `IGNAV_API_KEY` environment variable | No |
 | License / terms of use | Commercial API, 1,000 free requests and then $2 per 1,000 | Free, for personal and educational use |
-| Sampling frequency | Once a day, Monday to Thursday, after the market closes | Once a day, together with the ticket prices |
+| Sampling frequency | Once a day, Monday to Thursday, after the Tel Aviv Stock Exchange closes | In the same run as the ticket prices |
 
 ## 2. What is collected
 
@@ -25,38 +27,56 @@ We collect one way ticket prices from Tel Aviv on the three busiest routes of ea
 
 For each route we check flights 7, 30 and 90 days ahead and keep the cheapest flight of that day (if there is no flight on that date, we take the nearest flight one day before or after it). This gives us 18 prices per day (2 airlines x 3 routes x 3 dates).
 
-### Stock prices (from yfinance)
+### Stock prices (from Yahoo Finance)
 
 We collect the closing price of each airline's stock on the Tel Aviv Stock Exchange (El Al: `ELAL.TA`, Israir: `ISRG.TA`).
 
-## 3. Schema (`dataset.csv`)
+## 3. How collect.sh works
 
-All the samples are combined into one file, `dataset.csv`. Each row is one ticket price, meaning one airline, one destination and one date ahead, in one collection.
+1. Creates the folder `raw/YYYY-MM-DD/` (the date of the run) and the output file `raw/YYYY-MM-DD/HHMM.csv` (the time of the run).
+2. Downloads the stock price of each airline with `curl` and extracts it with `jq`.
+3. For every airline, route and date ahead, sends a request to Ignav with `curl`, and uses `jq` to keep only the flights of the right airline and take the minimum `price.amount`.
+4. Writes one CSV row per route and date ahead.
+5. The JSON responses are only kept in a temporary file during the run and are deleted at the end. Only the CSV is saved.
+
+The script must be run from the root of the repository (it writes to `raw/` relative to the current folder), with `IGNAV_API_KEY` set.
+
+## 4. Schema
+
+### Raw files (`raw/YYYY-MM-DD/HHMM.csv`)
+
+This is what `collect.sh` writes. Each row is one ticket price: one airline, one destination and one date ahead, in one run.
 
 | Column | Content | Units / format |
 |---|---|---|
-| `collected_at` | Date and time of the collection | `YYYY-MM-DD HH:MM`, Israel time |
 | `airline` | The airline | `ELAL` / `ISRAIR` |
 | `destination` | Destination airport (all flights leave from Tel Aviv) | IATA code: `JFK`, `CDG`, `LHR`, `BUS`, `BUD`, `ATH` |
-| `days_ahead` | Number of days between the collection date and the flight. Usually 7, 30 or 90, and one day more or less when we took the nearest flight | Days |
-| `price_usd` | Price of the cheapest flight | US dollars |
-| `stock_price_ils` | Closing price of the airline's stock | Shekels |
+| `days_ahead` | Number of days between the run and the flight. Usually 7, 30 or 90, and one day less or more when we took the nearest flight | Days |
+| `price_usd` | Price of the cheapest direct flight of that airline on that day | US dollars |
+| `stock_price_ils` | Last traded price of the airline's stock (closing price) | Shekels |
 
-Example:
+Example (`raw/2026-11-19/2010.csv`):
 
 ```
-collected_at,airline,destination,days_ahead,price_usd,stock_price_ils
-2026-11-18 22:43,ELAL,JFK,7,1092.00,21.22
-2026-11-18 22:43,ISRAIR,BUD,90,99.00,1.76
+airline,destination,days_ahead,price_usd,stock_price_ils
+ELAL,JFK,7,722,21.46
+ELAL,JFK,29,682,21.46
+ISRAIR,ATH,90,89,1.663
 ```
 
-The raw files (`raw/YYYY-mm-dd/HHMM.csv`) have the same columns without `collected_at`, because the date and time are already in the folder name and the file name.
+### Combined file (`dataset.csv`)
 
-## 4. Why these columns
+`dataset.csv` is not created by `collect.sh`. It will be built in a later step by joining all the raw files into one file and adding a `collected_at` column, taken from the folder name and the file name of each raw file:
 
-Ignav returns a lot of information that is not relevant for our research, so we only use 4 of its fields: the price, the destination, the airline code and the departure time. The price and the destination are saved as they are. The airline code tells us which airline the flight belongs to, and we use the departure time to calculate how many days ahead the flight is. All the other fields are dropped, because they are either not relevant or they repeat information we already have.
+| Column | Content | Units / format |
+|---|---|---|
+| `collected_at` | Date and time of the run | `YYYY-MM-DD HH:MM`, Israel time |
 
-From yfinance we only need the closing price of each stock, so we don't collect anything else.
+All the other columns are the same as in the raw files.
+
+## 5. Why these fields
+
+Both sources return much more information than we need, so `jq` keeps only the fields that are relevant for our research question and everything else is dropped.
 
 We also don't save the daily average price. We calculate it later in the analysis from the individual prices.
 
@@ -64,19 +84,18 @@ We also don't save the daily average price. We calculate it later in the analysi
 
 | Ignav field | What we do with it |
 |---|---|
-| `price.amount` | Saved as `price_usd` |
-| `destination` | Saved as `destination` |
-| `marketing_carrier_code` | Tells us which airline the flight belongs to, saved as `airline` |
-| `departure_time_local` | Used to calculate `days_ahead` |
+| `price.amount` | The minimum over the matching flights is saved as `price_usd` |
+| `outbound.segments[0].marketing_carrier_code` | Used to keep only flights of the airline we asked for (`LY` / `6H`). Saved as `airline` (`ELAL` / `ISRAIR`) |
 
 ### Ignav fields we drop
 
 | Ignav field | Why we drop it |
 |---|---|
 | `origin` | Always TLV |
+| `destination` | We already know it from the request |
 | `price.currency` | Always USD, and the unit is already in the column name |
 | `cabin_class` | Always economy |
-| `departure_date` | The date we asked for, `days_ahead` already has the real number of days |
+| `departure_date`, `departure_time_local` | `days_ahead` already holds the day we asked for |
 | `flight_number` | We look at prices, not at specific flights |
 | `departure_airport`, `arrival_airport` | Same for every route |
 | `arrival_time_local`, `departure_time_utc`, `arrival_time_utc` | Flight times, not related to the price |
@@ -87,28 +106,29 @@ We also don't save the daily average price. We calculate it later in the analysi
 | `has_mixed_carriers` | Always false, because we only ask for one airline and direct flights |
 | `bags` | Baggage allowance, not related to price changes |
 | `price.status` | Technical status of the price |
-| `observed_at` | When Ignav got the data, we already have `collected_at` |
+| `observed_at` | When Ignav got the data, the run time is already in the file name |
 | `ignav_id` | Internal ID for booking links |
 
-### yfinance fields we drop
+### Yahoo Finance fields
 
-`Open`, `High`, `Low`, `Volume`, `Dividends` and `Stock Splits`. We only use the closing price (`Close`).
+We only use `chart.result[0].meta.regularMarketPrice`. Everything else in the response is dropped: the rest of the `meta` block (currency, exchange, previous close, day high and low, volume, 52-week range and so on) and the `timestamp` and `indicators` arrays.
 
-## 5. Field translation (source to schema)
+## 6. Field translation (source to schema)
 
 | Field in the source | Column in the schema |
 |---|---|
-| Ignav `price.amount` | `price_usd` |
+| Ignav `price.amount` (minimum) | `price_usd` |
 | Ignav `marketing_carrier_code` (`LY` / `6H`) | `airline` (`ELAL` / `ISRAIR`) |
-| Ignav `departure_time_local` (calculated from it) | `days_ahead` |
-| yfinance `Close` | `stock_price_ils` |
-| Folder name and file name of the raw file | `collected_at` |
+| Destination sent in the request | `destination` |
+| The offset the script asked for (7/30/90, or ±1 day) | `days_ahead` |
+| Yahoo `meta.regularMarketPrice` / 100 | `stock_price_ils` |
+| Folder name and file name of the raw file | `collected_at` (only in `dataset.csv`) |
 
-## 6. Expected size after one semester
+## 7. Expected size after one semester
 
 We plan to collect once a day, Monday to Thursday. A semester is about 13 weeks, so we expect around 52 samples.
 
-`raw/` folder: each sample is one small CSV file with 18 rows (2 airlines x 3 destinations x 3 dates). One file is about 0.5 KB, so after 52 samples the whole folder will be about 30 KB.
+`raw/` folder: each sample is one small CSV file with up to 18 rows. One file is about 0.5 KB, so after 52 samples the whole folder will be about 30 KB.
 
 `dataset.csv`: 52 samples x 18 rows is about 940 rows. Each row is about 43 characters, so the file will be about 40 KB.
 
